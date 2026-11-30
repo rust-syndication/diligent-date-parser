@@ -315,4 +315,175 @@ mod test {
             Some(utc(2017, 12, 24, 15, 19, 25))
         );
     }
+
+    fn rendered(input: &str) -> Option<String> {
+        parse_date(input).map(|datetime| format!("{:?}", datetime))
+    }
+
+    /// Asserts on the rendered form, so that the wall-clock time, the fraction
+    /// and the offset are all compared. (`DateTime` equality ignores the offset.)
+    #[track_caller]
+    fn assert_parsed(input: &str, expected: Option<&str>) {
+        assert_eq!(rendered(input).as_deref(), expected, "input: {:?}", input);
+    }
+
+    // Both `+HHMM` and `+HH:MM` offsets are accepted.
+
+    #[test]
+    fn offset_with_colon_in_space_separated_datetime() {
+        assert_parsed(
+            "2014-01-11 01:18:21 +01:00",
+            Some("2014-01-11T01:18:21+01:00"),
+        );
+        assert_parsed(
+            "2014-01-11 01:18:21.125 +01:00",
+            Some("2014-01-11T01:18:21.125+01:00"),
+        );
+    }
+
+    #[test]
+    fn offset_with_colon_in_twitter_format() {
+        assert_parsed(
+            "Sun Dec 24 13:19:25 +02:00 2017",
+            Some("2017-12-24T13:19:25+02:00"),
+        );
+    }
+
+    // Limits of the supported range.
+
+    #[test]
+    fn end_of_year_9999() {
+        assert_parsed("9999-12-31T23:59:59Z", Some("9999-12-31T23:59:59+00:00"));
+    }
+
+    #[test]
+    fn year_beyond_9999() {
+        assert_parsed("14 Apr 20916", Some("+20916-04-14T00:00:00+00:00"));
+    }
+
+    #[test]
+    fn leap_second() {
+        assert_parsed("2014-01-11T23:59:60Z", Some("2014-01-11T23:59:60+00:00"));
+        assert_parsed(
+            "30 Jun 2012 23:59:60 +0000",
+            Some("2012-06-30T23:59:60+00:00"),
+        );
+    }
+
+    // Inputs which do not match a format exactly, but are accepted.
+
+    #[test]
+    fn non_breaking_space() {
+        assert_parsed("Apr\u{a0}21 2016", Some("2016-04-21T00:00:00+00:00"));
+    }
+
+    #[test]
+    fn malformed_offset_separator() {
+        assert_parsed(
+            "2014-01-11 01:18:21.125 +01 00",
+            Some("2014-01-11T01:18:21.125+01:00"),
+        );
+        assert_parsed(
+            "Sun Dec 24 13:19:25 +02 00 2017",
+            Some("2017-12-24T13:19:25+02:00"),
+        );
+    }
+
+    #[test]
+    fn zero_padded_five_digit_year() {
+        assert_parsed("28 Apr 02016", Some("2016-04-28T00:00:00+00:00"));
+    }
+
+    #[test]
+    fn missing_space_before_year_in_twitter_format() {
+        assert_parsed(
+            "Sun Dec 24 13:19:25 +02002017",
+            Some("2017-12-24T13:19:25+02:00"),
+        );
+    }
+
+    #[test]
+    fn fraction_longer_than_nanoseconds() {
+        assert_parsed(
+            "2014-01-11T01:18:21.1234567891Z",
+            Some("2014-01-11T01:18:21.123456789+00:00"),
+        );
+    }
+
+    // Inputs whose tail is discarded by the truncating fallbacks, which then
+    // assume UTC.
+
+    #[test]
+    fn offset_discarded_when_not_rfc3339() {
+        assert_parsed(
+            "2014-01-11T01:18:21+0100",
+            Some("2014-01-11T01:18:21+00:00"),
+        );
+        assert_parsed("2014-01-11T01:18:21+01", Some("2014-01-11T01:18:21+00:00"));
+        assert_parsed("2014-01-11T01:18+02:00", Some("2014-01-11T01:18:00+00:00"));
+        assert_parsed("2014-01-11T01+02:00", Some("2014-01-11T01:00:00+00:00"));
+    }
+
+    #[test]
+    fn offset_discarded_when_followed_by_zone_annotation() {
+        assert_parsed(
+            "2014-01-11T01:18:21+01:00[Europe/Paris]",
+            Some("2014-01-11T01:18:21+00:00"),
+        );
+    }
+
+    #[test]
+    fn offset_discarded_when_out_of_range() {
+        assert_parsed(
+            "2014-01-11T01:18:21+25:00",
+            Some("2014-01-11T01:18:21+00:00"),
+        );
+    }
+
+    #[test]
+    fn fraction_discarded_unless_three_digits() {
+        assert_parsed("2014-01-11 01:18:21.5", Some("2014-01-11T01:18:21+00:00"));
+        assert_parsed(
+            "2014-01-11 01:18:21.600732",
+            Some("2014-01-11T01:18:21+00:00"),
+        );
+    }
+
+    #[test]
+    fn fraction_and_offset_discarded_unless_three_digits() {
+        assert_parsed(
+            "2014-01-11 01:18:21.5 +0100",
+            Some("2014-01-11T01:18:21+00:00"),
+        );
+    }
+
+    // Inputs which are rejected.
+
+    #[test]
+    fn unknown_zone_name_rejected() {
+        assert_parsed("2 Jan 2006 15:04:05 CET", None);
+        assert_parsed("2 Jan 2006 15:04:05 BST", None);
+        assert_parsed("2 Jan 2006 15:04:05 FOO", None);
+    }
+
+    #[test]
+    fn utc_zone_name_rejected() {
+        assert_parsed("2 Jan 2006 15:04:05 UTC", None);
+    }
+
+    #[test]
+    fn rfc2822_offset_out_of_range_rejected() {
+        assert_parsed("2 Jan 2006 15:04:05 +2400", None);
+    }
+
+    #[test]
+    fn rfc2822_stray_whitespace_rejected() {
+        assert_parsed("Fri , 14 Dec 2012 04:00:00 -0800", None);
+        assert_parsed("2 Jan 2006 15 : 04 : 05 +0000", None);
+    }
+
+    #[test]
+    fn compact_iso8601_rejected() {
+        assert_parsed("20140111T011821Z", None);
+    }
 }
