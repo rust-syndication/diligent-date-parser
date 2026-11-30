@@ -6,20 +6,19 @@
 //!
 //! ```rust
 //! use diligent_date_parser::parse_date;
-//! use diligent_date_parser::chrono::prelude::*;
-//! use diligent_date_parser::chrono::offset::FixedOffset;
+//! use diligent_date_parser::jiff::{civil::date, tz};
 //!
 //! assert_eq!(
 //!     parse_date("Mon, 2 Jan 2006 15:04:05 MST"),
-//!     Some(FixedOffset::west(7 * 3600).ymd(2006, 1, 2).and_hms(15, 4, 5)),
+//!     date(2006, 1, 2).at(15, 4, 5, 0).to_zoned_datetime(tz::offset(-7).to_time_zone()).ok(),
 //! );
 //! assert_eq!(
 //!     parse_date("Apr 21 2016"),
-//!     Some(Utc.ymd(2016, 4, 21).and_hms(0, 0, 0).into()),
+//!     date(2016, 4, 21).to_zoned_datetime(tz::TimeZone::UTC).ok(),
 //! );
 //! assert_eq!(
 //!     parse_date("Sun Dec 24 13:19:25 +0200 2017"),
-//!     Some(Utc.ymd(2017, 12, 24).and_hms(11, 19, 25).into()),
+//!     date(2017, 12, 24).at(11, 19, 25, 0).to_zoned_datetime(tz::TimeZone::UTC).ok(),
 //! );
 //! assert_eq!(
 //!     parse_date("Yesterday"),
@@ -27,9 +26,13 @@
 //! );
 //! ```
 
-pub use chrono;
-use chrono::prelude::*;
-pub use chrono::{offset::FixedOffset, DateTime};
+pub use jiff;
+pub use jiff::ZonedDateTime;
+use jiff::{
+    civil::{Date, DateTime},
+    fmt::temporal::Pieces,
+    tz::TimeZone,
+};
 use std::convert::AsRef;
 
 fn cut(string: &str, len: usize) -> Option<&str> {
@@ -44,26 +47,31 @@ fn suffix(string: &str, suffix: &'static str) -> String {
     format!("{}{}", string, suffix)
 }
 
-fn rfc3339<T: AsRef<str>>(string: T) -> Option<DateTime<FixedOffset>> {
-    DateTime::parse_from_rfc3339(string.as_ref()).ok()
+// `Pieces`, unlike `Timestamp`, keeps the offset and, unlike `ZonedDateTime`,
+// does not require a time zone annotation.
+fn rfc3339<T: AsRef<str>>(string: T) -> Option<ZonedDateTime> {
+    let pieces = Pieces::parse(string.as_ref()).ok()?;
+    let datetime = pieces.date().to_datetime(pieces.time()?);
+    let offset = pieces.to_numeric_offset()?;
+    datetime.to_zoned_datetime(offset.to_time_zone()).ok()
 }
 
-fn rfc2822<T: AsRef<str>>(string: T) -> Option<DateTime<FixedOffset>> {
-    DateTime::parse_from_rfc2822(string.as_ref()).ok()
+fn rfc2822<T: AsRef<str>>(string: T) -> Option<ZonedDateTime> {
+    jiff::fmt::rfc2822::parse(string.as_ref()).ok()
 }
 
-fn utc_datetime(string: &str, format: &str) -> Option<DateTime<FixedOffset>> {
-    NaiveDateTime::parse_from_str(string, format)
-        .map(|d| Utc.from_utc_datetime(&d))
-        .ok()
-        .map(|d: DateTime<Utc>| d.into())
+fn offset_datetime(string: &str, format: &str) -> Option<ZonedDateTime> {
+    ZonedDateTime::strptime(format, string).ok()
 }
 
-fn utc_date(string: &str, format: &str) -> Option<DateTime<FixedOffset>> {
-    let date = NaiveDate::parse_from_str(string, format).ok()?;
-    let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-    let datetime = NaiveDateTime::new(date, time);
-    Some(Utc.from_utc_datetime(&datetime).into())
+fn utc_datetime(string: &str, format: &str) -> Option<ZonedDateTime> {
+    let datetime = DateTime::strptime(format, string).ok()?;
+    datetime.to_zoned_datetime(TimeZone::UTC).ok()
+}
+
+fn utc_date(string: &str, format: &str) -> Option<ZonedDateTime> {
+    let date = Date::strptime(format, string).ok()?;
+    date.to_zoned_datetime(TimeZone::UTC).ok()
 }
 
 /// Parses a string using multiple formats
@@ -72,17 +80,18 @@ fn utc_date(string: &str, format: &str) -> Option<DateTime<FixedOffset>> {
 ///
 /// ```rust
 /// # use diligent_date_parser::parse_date;
-/// # use diligent_date_parser::chrono::prelude::*;
-/// # use diligent_date_parser::chrono::offset::FixedOffset;
+/// # use diligent_date_parser::jiff::{civil::date, tz};
 /// let datetime = parse_date("Mon, 2 Jan 2006 15:04:05 MST");
-/// let expected = FixedOffset::west(7 * 3600).ymd(2006, 1, 2).and_hms(15, 4, 5);
-/// assert_eq!(datetime, Some(expected));
+/// let expected = date(2006, 1, 2).at(15, 4, 5, 0).to_zoned_datetime(tz::offset(-7).to_time_zone());
+/// assert_eq!(datetime, expected.ok());
 /// ```
-pub fn parse_date(string: &str) -> Option<DateTime<FixedOffset>> {
+pub fn parse_date(string: &str) -> Option<ZonedDateTime> {
     let trimmed = string.trim();
     None.or_else(|| rfc3339(trimmed))
-        .or_else(|| DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.3f %z").ok())
-        .or_else(|| utc_datetime(trimmed, "%Y-%m-%d %H:%M:%S%.3f"))
+        // `%z` only matches `+HHMM`, and `%:z` only matches `+HH:MM`
+        .or_else(|| offset_datetime(trimmed, "%Y-%m-%d %H:%M:%S%.f %z"))
+        .or_else(|| offset_datetime(trimmed, "%Y-%m-%d %H:%M:%S%.f %:z"))
+        .or_else(|| utc_datetime(trimmed, "%Y-%m-%d %H:%M:%S%.f"))
         .or_else(|| cut(trimmed, 20).and_then(rfc3339))
         .or_else(|| cut(trimmed, 19).map(|s| suffix(s, "Z")).and_then(rfc3339))
         .or_else(|| {
@@ -105,7 +114,8 @@ pub fn parse_date(string: &str) -> Option<DateTime<FixedOffset>> {
         .or_else(|| rfc2822(suffix(trimmed, ":00 +0000")))
         .or_else(|| rfc2822(suffix(trimmed, ":00:00 +0000")))
         .or_else(|| rfc2822(suffix(trimmed, " 00:00:00 +0000")))
-        .or_else(|| DateTime::parse_from_str(trimmed, "%a %b %d %H:%M:%S %z %Y").ok()) // twitter's format
+        .or_else(|| offset_datetime(trimmed, "%a %b %d %H:%M:%S %z %Y")) // twitter's format
+        .or_else(|| offset_datetime(trimmed, "%a %b %d %H:%M:%S %:z %Y"))
         .or_else(|| utc_date(trimmed, "%b %d %Y"))
         .or_else(|| utc_date(trimmed, "%b %e %Y"))
         .or_else(|| utc_date(trimmed, "%B %d %Y"))
@@ -121,12 +131,13 @@ pub fn parse_date(string: &str) -> Option<DateTime<FixedOffset>> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use chrono::Duration;
+    use jiff::{civil::date, tz, SignedDuration};
 
-    fn utc(year: i32, mon: u32, day: u32, hour: u32, min: u32, sec: u32) -> DateTime<FixedOffset> {
-        Utc.with_ymd_and_hms(year, mon, day, hour, min, sec)
+    fn utc(year: i16, mon: i8, day: i8, hour: i8, min: i8, sec: i8) -> ZonedDateTime {
+        date(year, mon, day)
+            .at(hour, min, sec, 0)
+            .to_zoned_datetime(TimeZone::UTC)
             .unwrap()
-            .into()
     }
 
     #[test]
@@ -138,9 +149,9 @@ mod test {
         assert_eq!(
             parse_date("2011-11-17T08:00:00-08:00"),
             Some(
-                FixedOffset::west_opt(8 * 3600)
-                    .unwrap()
-                    .with_ymd_and_hms(2011, 11, 17, 8, 0, 0)
+                date(2011, 11, 17)
+                    .at(8, 0, 0, 0)
+                    .to_zoned_datetime(tz::offset(-8).to_time_zone())
                     .unwrap()
             )
         );
@@ -170,7 +181,7 @@ mod test {
         );
         assert_eq!(
             parse_date("2013-03-20T10:46:37.600732+02:00"),
-            Some(utc(2013, 3, 20, 8, 46, 37) + Duration::microseconds(600732))
+            Some(utc(2013, 3, 20, 8, 46, 37) + SignedDuration::from_micros(600732))
         );
         assert_eq!(
             parse_date("2013-03-20T14:00:00.000000+02:00"),
@@ -178,7 +189,7 @@ mod test {
         );
         assert_eq!(
             parse_date("2013-10-21T18:23:10.394069+03:00"),
-            Some(utc(2013, 10, 21, 15, 23, 10) + Duration::microseconds(394069))
+            Some(utc(2013, 10, 21, 15, 23, 10) + SignedDuration::from_micros(394069))
         );
         assert_eq!(
             parse_date("2014-01-08T01:18:21"),
@@ -198,9 +209,9 @@ mod test {
         assert_eq!(
             parse_date("2014-01-11 01:18:21 +0100"),
             Some(
-                FixedOffset::east_opt(3600)
-                    .unwrap()
-                    .with_ymd_and_hms(2014, 01, 11, 1, 18, 21)
+                date(2014, 1, 11)
+                    .at(1, 18, 21, 0)
+                    .to_zoned_datetime(tz::offset(1).to_time_zone())
                     .unwrap()
             )
         );
@@ -210,7 +221,7 @@ mod test {
         );
         assert_eq!(
             parse_date(" 2014-01-11 01:18:21.125 "),
-            Some(utc(2014, 01, 11, 1, 18, 21) + Duration::milliseconds(125))
+            Some(utc(2014, 01, 11, 1, 18, 21) + SignedDuration::from_millis(125))
         );
         assert_eq!(
             parse_date("Fri, 12 Feb 2016 14:08:24 +0000"),
@@ -314,5 +325,184 @@ mod test {
             parse_date("Sun Dec 24 13:19:25 -0200 2017"),
             Some(utc(2017, 12, 24, 15, 19, 25))
         );
+    }
+
+    fn rendered(input: &str) -> Option<String> {
+        parse_date(input).map(|datetime| datetime.strftime("%Y-%m-%dT%H:%M:%S%.f%:z").to_string())
+    }
+
+    /// Asserts on the rendered form, so that the wall-clock time, the fraction
+    /// and the offset are all compared. (`ZonedDateTime` equality ignores the offset.)
+    #[track_caller]
+    fn assert_parsed(input: &str, expected: Option<&str>) {
+        assert_eq!(rendered(input).as_deref(), expected, "input: {:?}", input);
+    }
+
+    // Both `+HHMM` and `+HH:MM` offsets are accepted.
+
+    #[test]
+    fn offset_with_colon_in_space_separated_datetime() {
+        assert_parsed(
+            "2014-01-11 01:18:21 +01:00",
+            Some("2014-01-11T01:18:21+01:00"),
+        );
+        assert_parsed(
+            "2014-01-11 01:18:21.125 +01:00",
+            Some("2014-01-11T01:18:21.125+01:00"),
+        );
+    }
+
+    #[test]
+    fn offset_with_colon_in_twitter_format() {
+        assert_parsed(
+            "Sun Dec 24 13:19:25 +02:00 2017",
+            Some("2017-12-24T13:19:25+02:00"),
+        );
+    }
+
+    // Limits of the supported range. jiff supports instants up to
+    // 9999-12-30T22:00:00Z and does not represent leap seconds.
+
+    #[test]
+    fn end_of_year_9999() {
+        assert_parsed("9999-12-31T23:59:59Z", None);
+    }
+
+    #[test]
+    fn year_beyond_9999() {
+        assert_parsed("14 Apr 20916", None);
+    }
+
+    #[test]
+    fn leap_second() {
+        assert_parsed("2014-01-11T23:59:60Z", Some("2014-01-11T23:59:59+00:00"));
+        assert_parsed(
+            "30 Jun 2012 23:59:60 +0000",
+            Some("2012-06-30T23:59:59+00:00"),
+        );
+    }
+
+    // Inputs which do not match a format exactly. Some are rejected, and some
+    // match a different format than intended.
+
+    #[test]
+    fn non_breaking_space_rejected() {
+        assert_parsed("Apr\u{a0}21 2016", None);
+    }
+
+    #[test]
+    fn malformed_offset_separator() {
+        assert_parsed(
+            "2014-01-11 01:18:21.125 +01 00",
+            Some("2014-01-11T01:18:21+00:00"),
+        );
+        assert_parsed("Sun Dec 24 13:19:25 +02 00 2017", None);
+    }
+
+    #[test]
+    fn zero_padded_five_digit_year_rejected() {
+        assert_parsed("28 Apr 02016", None);
+    }
+
+    #[test]
+    fn missing_space_before_year_in_twitter_format() {
+        assert_parsed(
+            "Sun Dec 24 13:19:25 +02002017",
+            Some("0017-12-24T13:19:25+02:00:20"),
+        );
+    }
+
+    #[test]
+    fn fraction_discarded_when_longer_than_nanoseconds() {
+        assert_parsed(
+            "2014-01-11T01:18:21.1234567891Z",
+            Some("2014-01-11T01:18:21+00:00"),
+        );
+    }
+
+    // Inputs with offsets or fractions that are not strictly RFC 3339 or RFC 2822.
+
+    #[test]
+    fn offset_kept_when_not_rfc3339() {
+        assert_parsed(
+            "2014-01-11T01:18:21+0100",
+            Some("2014-01-11T01:18:21+01:00"),
+        );
+        assert_parsed("2014-01-11T01:18:21+01", Some("2014-01-11T01:18:21+01:00"));
+        assert_parsed("2014-01-11T01:18+02:00", Some("2014-01-11T01:18:00+02:00"));
+        assert_parsed("2014-01-11T01+02:00", Some("2014-01-11T01:00:00+02:00"));
+    }
+
+    #[test]
+    fn offset_kept_when_followed_by_zone_annotation() {
+        assert_parsed(
+            "2014-01-11T01:18:21+01:00[Europe/Paris]",
+            Some("2014-01-11T01:18:21+01:00"),
+        );
+    }
+
+    #[test]
+    fn offset_of_a_day_or_more() {
+        assert_parsed(
+            "2014-01-11T01:18:21+25:00",
+            Some("2014-01-11T01:18:21+25:00"),
+        );
+    }
+
+    #[test]
+    fn fraction_of_any_length() {
+        assert_parsed("2014-01-11 01:18:21.5", Some("2014-01-11T01:18:21.5+00:00"));
+        assert_parsed(
+            "2014-01-11 01:18:21.600732",
+            Some("2014-01-11T01:18:21.600732+00:00"),
+        );
+    }
+
+    #[test]
+    fn fraction_of_any_length_with_offset() {
+        assert_parsed(
+            "2014-01-11 01:18:21.5 +0100",
+            Some("2014-01-11T01:18:21.5+01:00"),
+        );
+    }
+
+    // Inputs accepted more leniently than RFC 3339 or RFC 2822 strictly require.
+    // RFC 5322, section 4.3: unknown zone names should be treated as "-0000".
+
+    #[test]
+    fn unknown_zone_name_assumed_utc() {
+        assert_parsed("2 Jan 2006 15:04:05 CET", Some("2006-01-02T15:04:05+00:00"));
+        assert_parsed("2 Jan 2006 15:04:05 BST", Some("2006-01-02T15:04:05+00:00"));
+        assert_parsed("2 Jan 2006 15:04:05 FOO", Some("2006-01-02T15:04:05+00:00"));
+    }
+
+    #[test]
+    fn utc_zone_name() {
+        assert_parsed("2 Jan 2006 15:04:05 UTC", Some("2006-01-02T15:04:05+00:00"));
+    }
+
+    #[test]
+    fn rfc2822_offset_of_a_day_or_more() {
+        assert_parsed(
+            "2 Jan 2006 15:04:05 +2400",
+            Some("2006-01-02T15:04:05+24:00"),
+        );
+    }
+
+    #[test]
+    fn rfc2822_stray_whitespace() {
+        assert_parsed(
+            "Fri , 14 Dec 2012 04:00:00 -0800",
+            Some("2012-12-14T04:00:00-08:00"),
+        );
+        assert_parsed(
+            "2 Jan 2006 15 : 04 : 05 +0000",
+            Some("2006-01-02T15:04:05+00:00"),
+        );
+    }
+
+    #[test]
+    fn compact_iso8601() {
+        assert_parsed("20140111T011821Z", Some("2014-01-11T01:18:21+00:00"));
     }
 }
